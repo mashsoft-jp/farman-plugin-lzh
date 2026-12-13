@@ -91,8 +91,8 @@ struct archive* openLzh(const QString& archivePath) {
   return a;
 }
 
-// listEntries で返すエントリ数の上限。
-constexpr qsizetype kMaxEntries = 1000000;
+// listEntries で返すエントリ数の上限 (1 件ごとに先頭から読み直すので控えめに)。
+constexpr qsizetype kMaxEntries = 100000;
 
 } // namespace
 
@@ -201,11 +201,12 @@ bool LzhArchivePlugin::extractEntry(const QString& archivePath,
     if (readEntryPath(entry) != entryPath) continue;
 
     found = true;
-    // 書き出し先が既にシンボリックリンクなら、リンクの先を書き換えないよう
-    // リンク自体を消してから作る (ホスト側でも上書き確認で消すが念のため)。
-    if (destInfo.isSymLink() && !QFile::remove(destPath)) break;
+    // 既存の名前 (シンボリックリンク・ハードリンクを含む) を辿って中身を書き換え
+    // ないよう、いったん消してから「新規作成のみ」(O_EXCL 相当) で開く。消した後に
+    // 同じ名前が作り直されていたら開けずに失敗する。上書きの確認はホスト側で済んでいる。
+    QFile::remove(destPath);
     QFile out(destPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) break;
+    if (!out.open(QIODevice::WriteOnly | QIODevice::NewOnly)) break;
 
     // ヘッダの元サイズを超えて書かない (展開爆弾でディスクを使い切らない)。
     const la_int64_t declared = archive_entry_size_is_set(entry)
