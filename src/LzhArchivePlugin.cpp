@@ -71,10 +71,12 @@ QString readEntryPath(struct archive_entry* entry) {
 // 成功時は開いた archive* を返す (呼び出し側で close/free)。失敗時 nullptr。
 struct archive* openLzh(const QString& archivePath) {
   struct archive* a = archive_read_new();
-  // lzh/lha フォーマットのみ有効化 (このプラグインの責務範囲)。フィルタは
-  // 念のため全て許可しておく (lzh は通常フィルタ無しだが害はない)。
+  // lzh/lha フォーマットのみ有効化 (このプラグインの責務範囲)。フィルタ
+  // (gzip / xz / lrzip など) は付けない。lzh は外側を圧縮しない形式で、
+  // filter_all だと不要なデコーダや、ライブラリが無いとき外部プログラムを
+  // 起動する経路 (lrzip / grzip 等) まで攻撃面に入ってしまう。
   archive_read_support_format_lha(a);
-  archive_read_support_filter_all(a);
+  archive_read_support_filter_none(a);
 
 #ifdef Q_OS_WIN
   const int r = archive_read_open_filename_w(a, asWChar(archivePath), 64 * 1024);
@@ -88,6 +90,9 @@ struct archive* openLzh(const QString& archivePath) {
   }
   return a;
 }
+
+// listEntries で返すエントリ数の上限。
+constexpr qsizetype kMaxEntries = 1000000;
 
 } // namespace
 
@@ -126,6 +131,14 @@ ArchiveListResult LzhArchivePlugin::listEntries(const QString&     archivePath,
 
     const QString path = readEntryPath(entry);
     if (path.isEmpty()) continue;
+
+    // エントリ数の上限 (数百万エントリの細工ファイルでメモリを使い切らない)。
+    if (result.entries.size() >= kMaxEntries) {
+      result.error = tr("Too many entries in the archive (limit %1).").arg(kMaxEntries);
+      archive_read_close(a);
+      archive_read_free(a);
+      return result;  // ok == false
+    }
 
     // 安全性フィルタ・合成ディレクトリ生成はホスト側 (ArchiveContext) が行う。
     // ここでは raw な一覧をそのまま返す。
@@ -188,8 +201,16 @@ bool LzhArchivePlugin::extractEntry(const QString& archivePath,
     if (readEntryPath(entry) != entryPath) continue;
 
     found = true;
+    // 書き出し先が既にシンボリックリンクなら、リンクの先を書き換えないよう
+    // リンク自体を消してから作る (ホスト側でも上書き確認で消すが念のため)。
+    if (destInfo.isSymLink() && !QFile::remove(destPath)) break;
     QFile out(destPath);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) break;
+
+    // ヘッダの元サイズを超えて書かない (展開爆弾でディスクを使い切らない)。
+    const la_int64_t declared = archive_entry_size_is_set(entry)
+                                  ? archive_entry_size(entry) : -1;
+    la_int64_t total = 0;
 
     bool writeOk = true;
     const void* buf = nullptr;
@@ -199,6 +220,8 @@ bool LzhArchivePlugin::extractEntry(const QString& archivePath,
       const int rr = archive_read_data_block(a, &buf, &sz, &off);
       if (rr == ARCHIVE_EOF) break;
       if (rr < ARCHIVE_OK)  { writeOk = false; break; }
+      total += static_cast<la_int64_t>(sz);
+      if (declared >= 0 && total > declared) { writeOk = false; break; }
       const qint64 written = out.write(reinterpret_cast<const char*>(buf), sz);
       if (written < 0 || static_cast<size_t>(written) != sz) {
         writeOk = false; break;
