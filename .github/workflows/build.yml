@@ -1,0 +1,189 @@
+# GitHub Actions: 3 OS で LZH プラグインをビルドできるかを確かめる CI。
+# 署名・公証と Release の作成はしない (それは release.yml がタグ push で行う)。
+#
+#   トリガ:
+#     - ブランチへの push / PR
+#     - workflow_dispatch (GitHub UI から手動起動)
+#
+#   ビルド手順は release.yml の build ジョブと同じ。依存 (Qt / libarchive) の
+#   版を変えるときは release.yml と揃えること。
+
+name: Build
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # farman 本体 (.github/workflows/release.yml の QT_VERSION) と揃えること。
+  QT_VERSION: 6.10.3
+  BUILD_TYPE: Release
+  # ビルドに使う libarchive の版。farman 本体 (.github/workflows/release.yml の
+  # LIBARCHIVE_VERSION) と揃えること。Homebrew / apt / vcpkg 任せだと版が
+  # 固定されないため、公式リリースを固定版・ハッシュ検証付きでビルドして使う。
+  #   macOS / Linux: ci/build-libarchive.sh (下の SHA-256 で tarball を検証)
+  #   Windows: vcpkg オーバーレイポート ci/vcpkg-ports/libarchive
+  # 実際に拾った版は configure (FARMAN_REQUIRED_LIBARCHIVE_VERSION) で確認する。
+  LIBARCHIVE_VERSION: 3.8.11
+  LIBARCHIVE_SHA256: a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (arm64)
+            os: macos-latest
+            qt_host: mac
+            qt_arch: clang_64
+            artifact_name: macos
+          - name: Linux (x86_64)
+            os: ubuntu-22.04
+            qt_host: linux
+            qt_arch: linux_gcc_64
+            artifact_name: linux
+          - name: Windows (x64)
+            os: windows-latest
+            qt_host: windows
+            qt_arch: win64_msvc2022_64
+            artifact_name: windows
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: ${{ matrix.qt_host }}
+          target: desktop
+          arch: ${{ matrix.qt_arch }}
+          # qt5compat: Core5Compat (QTextCodec 経由の Shift-JIS 判定で使う)
+          modules: qt5compat
+
+      # ──────── 依存ライブラリ (libarchive) ────────
+      - name: Install libarchive (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install xz zstd lz4
+          prefix="$HOME/farman-deps/libarchive"
+          ci/build-libarchive.sh "$prefix"
+          echo "LibArchive_ROOT=$prefix" >> "$GITHUB_ENV"
+
+      - name: Install libarchive (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # apt の libarchive-dev (22.04 は 3.6.0) は使わず、固定版をビルドする
+          sudo apt-get install -y zlib1g-dev libbz2-dev liblzma-dev libzstd-dev \
+            liblz4-dev libxml2-dev nettle-dev libacl1-dev
+          prefix="$HOME/farman-deps/libarchive"
+          ci/build-libarchive.sh "$prefix"
+          echo "LibArchive_ROOT=$prefix" >> "$GITHUB_ENV"
+
+      # vcpkg のバイナリキャッシュ。2 回目以降の Windows ビルドで libarchive +
+      # 圧縮系依存の再ビルドを省く。以前の `x-gha` バックエンドは vcpkg 側で
+      # 削除済み (警告だけで毎回フルビルドになる) なので、farman 本体と同じく
+      # 既定の files バックエンドの保存先を actions/cache で保存する。
+      - name: Restore vcpkg binary cache (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\vcpkg-binary-cache
+          key: vcpkg-${{ runner.os }}-lzh-${{ hashFiles('.github/workflows/*.yml', 'ci/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-lzh-
+
+      - name: Install libarchive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-binary-cache
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          # libarchive は固定版のオーバーレイポート (ci/vcpkg-ports) を使う
+          vcpkg install libarchive:x64-windows `
+            --overlay-ports="$((Get-Location).Path)/ci/vcpkg-ports"
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" `
+            | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # ──────── Configure / Build ────────
+      - name: Configure (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+            -DFARMAN_REQUIRED_LIBARCHIVE_VERSION="${{ env.LIBARCHIVE_VERSION }}"
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -B build `
+            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DFARMAN_REQUIRED_LIBARCHIVE_VERSION="${{ env.LIBARCHIVE_VERSION }}"
+
+      - name: Build
+        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 2
+
+      # ──────── 成果物の収集・命名 ────────
+      # ビルド出力先はジェネレータで異なる (単一構成: build/dist/, MSVC 多構成:
+      # build/dist/Release/)。拡張子も OS で違うので find で拾って正規名にする。
+      - name: Collect artifact (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p out
+          f=$(find build -type f \( -name 'LzhArchivePlugin.dylib' -o -name 'LzhArchivePlugin.so' \) | head -1)
+          echo "built: $f"
+          cp "$f" "out/$(basename "$f")"
+
+          # macOS: プラグインの Qt / libarchive 参照を、farman.app が
+          # macdeployqt でバンドルする実ファイル位置 @executable_path/../Frameworks/
+          # に書き換える。@executable_path は「ロードする側の "実行ファイル"
+          # (= farman 本体)」を指すので、外部ディレクトリに置いたプラグインでも
+          # farman.app/Contents/Frameworks/ の既ロード済みフレームワークに解決・
+          # 再利用される (Qt バージョンや framework の install-name id に依存しない)。
+          # ※ @rpath だとプラグイン自身の RPATH で解決されてしまい、farman の
+          #   バンドルには届かないため不可 (実機検証で確認済み)。
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            dylib="out/LzhArchivePlugin.dylib"
+            fw="@executable_path/../Frameworks"
+            for dep in $(otool -L "$dylib" | awk 'NR>1{print $1}'); do
+              case "$dep" in
+                *QtCore.framework*)
+                  install_name_tool -change "$dep" \
+                    "$fw/QtCore.framework/Versions/A/QtCore" "$dylib" ;;
+                *QtCore5Compat.framework*)
+                  install_name_tool -change "$dep" \
+                    "$fw/QtCore5Compat.framework/Versions/A/QtCore5Compat" "$dylib" ;;
+                *libarchive*.dylib)
+                  install_name_tool -change "$dep" \
+                    "$fw/libarchive.13.dylib" "$dylib" ;;
+              esac
+            done
+            echo "=== rewritten otool -L ==="
+            otool -L "$dylib" || true
+          fi
+
+      - name: Collect artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $f = Get-ChildItem -Path build -Recurse -Filter LzhArchivePlugin.dll | Select-Object -First 1
+          Write-Host "built: $($f.FullName)"
+          Copy-Item $f.FullName "out/LzhArchivePlugin.dll"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LzhArchivePlugin-${{ matrix.artifact_name }}
+          path: out
+          retention-days: 7

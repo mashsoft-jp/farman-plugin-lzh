@@ -17,7 +17,9 @@ set(CMAKE_AUTOMOC ON)
 find_package(Qt6 REQUIRED COMPONENTS Core Core5Compat)
 
 # Homebrew の libarchive は keg-only なので明示的にパスを通す。
-if(APPLE)
+# CI は版を固定してソースからビルドした libarchive を LibArchive_ROOT で渡す
+# (ci/build-libarchive.sh)。そのときは Homebrew 版を探索パスに足さない。
+if(APPLE AND NOT LibArchive_ROOT AND NOT DEFINED ENV{LibArchive_ROOT})
   if(EXISTS /opt/homebrew/opt/libarchive)
     list(APPEND CMAKE_PREFIX_PATH /opt/homebrew/opt/libarchive)
   elseif(EXISTS /usr/local/opt/libarchive)
@@ -25,6 +27,18 @@ if(APPLE)
   endif()
 endif()
 find_package(LibArchive REQUIRED)
+# CI ではビルドに使う libarchive の版を farman 本体と同じ版に固定している。
+# 意図しない版 (ランナーに元から入っているものなど) を拾ったら止める。
+set(FARMAN_REQUIRED_LIBARCHIVE_VERSION "" CACHE STRING
+  "Fail the configure unless libarchive is exactly this version (empty: any)")
+if(FARMAN_REQUIRED_LIBARCHIVE_VERSION)
+  if(NOT LibArchive_VERSION VERSION_EQUAL FARMAN_REQUIRED_LIBARCHIVE_VERSION)
+    message(FATAL_ERROR
+      "libarchive ${FARMAN_REQUIRED_LIBARCHIVE_VERSION} is required, but found "
+      "${LibArchive_VERSION} (${LibArchive_INCLUDE_DIRS})")
+  endif()
+endif()
+message(STATUS "libarchive ${LibArchive_VERSION}: ${LibArchive_LIBRARIES}")
 
 # ── プラグイン本体 ────────────────────────────────────────────────
 # farman-sdk/ は farman 本体から vendoring した共有ファイル (ABI ヘッダ

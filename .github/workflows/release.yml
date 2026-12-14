@@ -39,6 +39,14 @@ env:
   # farman 本体 (.github/workflows/release.yml の QT_VERSION) と揃えること。
   QT_VERSION: 6.10.3
   BUILD_TYPE: Release
+  # ビルドに使う libarchive の版。farman 本体 (.github/workflows/release.yml の
+  # LIBARCHIVE_VERSION) と揃えること。Homebrew / apt / vcpkg 任せだと版が
+  # 固定されないため、公式リリースを固定版・ハッシュ検証付きでビルドして使う。
+  #   macOS / Linux: ci/build-libarchive.sh (下の SHA-256 で tarball を検証)
+  #   Windows: vcpkg オーバーレイポート ci/vcpkg-ports/libarchive
+  # 実際に拾った版は configure (FARMAN_REQUIRED_LIBARCHIVE_VERSION) で確認する。
+  LIBARCHIVE_VERSION: 3.8.11
+  LIBARCHIVE_SHA256: a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2
 
 jobs:
   build:
@@ -81,41 +89,55 @@ jobs:
       # ──────── 依存ライブラリ (libarchive) ────────
       - name: Install libarchive (macOS)
         if: runner.os == 'macOS'
-        run: brew install libarchive
+        run: |
+          brew install xz zstd lz4
+          prefix="$HOME/farman-deps/libarchive"
+          ci/build-libarchive.sh "$prefix"
+          echo "LibArchive_ROOT=$prefix" >> "$GITHUB_ENV"
 
       - name: Install libarchive (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libarchive-dev
+          # apt の libarchive-dev (22.04 は 3.6.0) は使わず、固定版をビルドする
+          sudo apt-get install -y zlib1g-dev libbz2-dev liblzma-dev libzstd-dev \
+            liblz4-dev libxml2-dev nettle-dev libacl1-dev
+          prefix="$HOME/farman-deps/libarchive"
+          ci/build-libarchive.sh "$prefix"
+          echo "LibArchive_ROOT=$prefix" >> "$GITHUB_ENV"
 
-      # vcpkg のバイナリキャッシュ (GitHub Actions Cache バックエンド) を使うと、
-      # 2 回目以降の Windows ビルドで libarchive + 圧縮系依存の再ビルドを省ける
-      # (初回コールドビルドは 15 分前後 → キャッシュヒット時は数分)。GHA Cache に
-      # 書き込むための URL / token をこのステップで後続へエクスポートする。
-      - name: Setup vcpkg binary cache env (Windows)
+      # vcpkg のバイナリキャッシュ。2 回目以降の Windows ビルドで libarchive +
+      # 圧縮系依存の再ビルドを省く。以前の `x-gha` バックエンドは vcpkg 側で
+      # 削除済み (警告だけで毎回フルビルドになる) なので、farman 本体と同じく
+      # 既定の files バックエンドの保存先を actions/cache で保存する。
+      - name: Restore vcpkg binary cache (Windows)
         if: runner.os == 'Windows'
-        uses: actions/github-script@v7
+        uses: actions/cache@v4
         with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+          path: ${{ github.workspace }}\vcpkg-binary-cache
+          key: vcpkg-${{ runner.os }}-lzh-${{ hashFiles('.github/workflows/*.yml', 'ci/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-lzh-
 
       - name: Install libarchive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          # x-gha: GitHub Actions Cache を vcpkg のバイナリキャッシュ先にする。
-          VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-binary-cache
         run: |
-          vcpkg install libarchive:x64-windows
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          # libarchive は固定版のオーバーレイポート (ci/vcpkg-ports) を使う
+          vcpkg install libarchive:x64-windows `
+            --overlay-ports="$((Get-Location).Path)/ci/vcpkg-ports"
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" `
             | Out-File -FilePath $env:GITHUB_ENV -Append
 
       # ──────── Configure / Build ────────
       - name: Configure (Unix)
         if: runner.os != 'Windows'
-        run: cmake -B build -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+            -DFARMAN_REQUIRED_LIBARCHIVE_VERSION="${{ env.LIBARCHIVE_VERSION }}"
 
       - name: Configure (Windows)
         if: runner.os == 'Windows'
@@ -123,7 +145,8 @@ jobs:
         run: |
           cmake -B build `
             -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} `
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DFARMAN_REQUIRED_LIBARCHIVE_VERSION="${{ env.LIBARCHIVE_VERSION }}"
 
       - name: Build
         run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 2
