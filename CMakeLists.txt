@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(farman-plugin-lzh VERSION 1.0.0 LANGUAGES CXX)
+project(farman-plugin-lzh VERSION 1.0.1 LANGUAGES CXX)
 
 # farman 本体とは独立してビルドする、farman 用の外部アーカイブプラグイン。
 # 成果物 LzhArchivePlugin.(dylib|so|dll) を farman の外部プラグインディレクトリ
